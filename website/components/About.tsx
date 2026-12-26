@@ -1,29 +1,33 @@
+const link = (href: string, text: string) => (
+  <a href={href} target="_blank" rel="noopener noreferrer" className="link">{text}</a>
+);
+
 export default function About() {
   return (
-    <section id="about" className="bg-white py-20 px-6">
-      <div className="mx-auto max-w-3xl">
-        <h2 className="text-3xl font-bold text-gray-900">About</h2>
-        <p className="mt-4 text-gray-700 leading-relaxed">
-          This project uses a Dual-Branch U-Net convolutional neural network to
-          downscale NASA IMERG precipitation data from 10&nbsp;km to 250&nbsp;m
-          resolution over the Big Island of Hawai&#700;i. The model fuses
-          satellite precipitation and cloud cover with high-resolution
-          topographic data to produce fine-scale daily rainfall fields,
-          supervised by ~165 ground-truth rain gauge stations from the
-          Hawai&#700;i Climate Data Portal.
-        </p>
-
-        <h3 className="mt-8 text-xl font-semibold text-gray-800">Special Thanks</h3>
-        <p className="mt-3 text-gray-700 leading-relaxed">
-          Special thanks to{' '}
-          <a href="https://github.com/ETappert" target="_blank" rel="noopener noreferrer" className="font-semibold text-blue-600 hover:underline">Elisabeth Tappert</a>
-          {' '}and{' '}
-          <a href="https://github.com/gabdele" target="_blank" rel="noopener noreferrer" className="font-semibold text-blue-600 hover:underline">Gabriela de Leon</a>
-          {' '}for their support throughout this project, helping with data reprojection,
-          building the input DataLoader pipeline, and rasterising rain gauge station data into
-          training targets.
-        </p>
+    <footer id="about" className="bg-ink py-20 text-paper">
+      <div className="wrap grid gap-12 md:grid-cols-2">
+        <div>
+          <h2>About</h2>
+          <p className="mt-6">
+            Built by {link('https://bikal3.com.np/', 'Bikal Shrestha')} for the ADLEO course. The code, the training
+            pipeline and the trained weights are {link('https://github.com/bikal3/dual-branch-unet-precip', 'on GitHub')}.
+          </p>
+          <h3 className="mt-10">Special thanks</h3>
+          <p className="mt-3">
+            {link('https://github.com/ETappert', 'Elisabeth Tappert')} and {link('https://github.com/gabdele', 'Gabriela de Leon')}{' '}
+            helped with data reprojection, the input data loader and turning gauge records into training targets.
+          </p>
+        </div>
+        <div>
+          <h3>Data</h3>
+          <ul className="mt-3 space-y-3">
+            <li>{link('https://gpm.nasa.gov/data/imerg', 'NASA GPM IMERG')} Early Run V07B, daily rainfall</li>
+            <li>{link('https://registry.opendata.aws/noaa-goes/', 'NOAA GOES-17')} ABI clear-sky mask</li>
+            <li>{link('https://www.hawaii.edu/climate-data-portal/', 'Hawaiʻi Climate Data Portal')} daily rain gauges</li>
+            <li>30 m elevation model of the Hawaiian Islands</li>
+          </ul>
+        </div>
       </div>
-    </section>
+    </footer>
   );
 }

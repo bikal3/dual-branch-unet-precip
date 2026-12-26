@@ -1,18 +1,20 @@
-import { render, screen } from '@testing-library/react';
+import { fireEvent, render, screen } from '@testing-library/react';
+import Home from '@/pages/index';
 import NavBar from '@/components/NavBar';
 
-describe('NavBar', () => {
-  it('renders all section links', () => {
-    render(<NavBar />);
-    expect(screen.getByRole('link', { name: /problem/i })).toHaveAttribute('href', '#problem');
-    expect(screen.getByRole('link', { name: /approach/i })).toHaveAttribute('href', '#approach');
-    expect(screen.getByRole('link', { name: /results/i })).toHaveAttribute('href', '#results');
-    expect(screen.getByRole('link', { name: /demo/i })).toHaveAttribute('href', '#demo');
-    expect(screen.getByRole('link', { name: /about/i })).toHaveAttribute('href', '#about');
-  });
+jest.mock('@/lib/createWorker', () => ({ createWorker: jest.fn() }));
 
-  it('renders the project title', () => {
-    render(<NavBar />);
-    expect(screen.getByText(/precipitation downsampling/i)).toBeInTheDocument();
-  });
+test('every menu link leads to a section on the page', () => {
+  const { container } = render(<Home basePath="" />);
+  const links = screen.getByRole('navigation').querySelectorAll('a');
+  expect(links.length).toBeGreaterThan(6);
+  links.forEach((a) => expect(container.querySelector(a.getAttribute('href')!)).not.toBeNull());
+});
+
+test('the mobile menu opens and closes', () => {
+  render(<NavBar />);
+  fireEvent.click(screen.getByRole('button', { name: 'Menu' }));
+  expect(screen.getByRole('button', { name: 'Close' })).toHaveAttribute('aria-expanded', 'true');
+  fireEvent.click(screen.getByRole('link', { name: 'Results' }));
+  expect(screen.getByRole('button', { name: 'Menu' })).toHaveAttribute('aria-expanded', 'false');
 });
