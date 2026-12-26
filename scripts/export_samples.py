@@ -1,143 +1,167 @@
 #!/usr/bin/env python3
 """
-Export IMERG input and model-prediction PNGs for the website demo.
+Export everything the website shows from the v2 checkpoint.
 
-Usage:
     python scripts/export_samples.py
 
-Outputs (per date):
-    website/public/samples/YYYY-MM-DD/imerg.png
-    website/public/samples/YYYY-MM-DD/pred.png
+website/public/data/
+    terrain.png        R,G = elevation (0.1 m steps, 16 bit), B = land mask
+    YYYY-MM-DD.png     R = IMERG mm, G = cloud fraction, B = predicted mm (see encode_mm)
+    weights.bin        float16 network weights, batch norm folded into the convolutions
+website/data/
+    days.json          coarse IMERG cells and gauge readings for each demo day
+    metrics.json       scores and loss history
+    contours.json      coastline and elevation contours as SVG paths
+website/__tests__/parity.json   one PyTorch input/output pair, to test the browser version
 """
+import json
 import sys
 from pathlib import Path
-import numpy as np
-import rasterio
-import torch
-# matplotlib.use('Agg') must be called before any pyplot import to force the
-# non-interactive backend (required in headless / server environments).
+
 import matplotlib
-matplotlib.use('Agg')
+matplotlib.use("Agg")
 import matplotlib.pyplot as plt
+import numpy as np
+import torch
+from PIL import Image
+from torch.nn.utils.fusion import fuse_conv_bn_weights
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(BASE_DIR))
 
 from src.models.unet import DualBranchUNet
+from src.training.station_dataset import (DATA, H, HST_OFFSET_H, NORTH, RES, W, WEST, encode_inputs, load)
 
-# ── Config ──────────────────────────────────────────────────────────────────
-CHECKPOINT    = BASE_DIR / "models" / "dual_branch_unet.pth"
-PROCESSED_DIR = BASE_DIR / "data" / "processed" / "input"
-OUT_DIR       = BASE_DIR / "website" / "public" / "samples"
-CHIP_SIZE     = 32
-BATCH_SIZE    = 64
-
-# Three dates spread across the training year (2020). Edit as needed.
-SAMPLE_DATES = ["20200115", "20200310", "20200720"]
-# ─────────────────────────────────────────────────────────────────────────────
+SITE = BASE_DIR / "website"
+PUBLIC, JSON_DIR = SITE / "public" / "data", SITE / "data"
+MODELS = BASE_DIR / "models"
+CHIP, STRIDE = 32, 8
+TEST = ("20210401", "20210630")
+MAX_MM = 400.0
 
 
-def load_model(checkpoint: Path, device: torch.device) -> DualBranchUNet:
-    model = DualBranchUNet(branch1_in=2, branch2_in=3)
-    state = torch.load(checkpoint, map_location=device, weights_only=True)
-    model.load_state_dict(state)
+def encode_mm(mm):
+    """0..400 mm on a log scale in one byte. Decoded in website/lib/grid.ts."""
+    return np.round(np.log1p(np.clip(mm, 0, MAX_MM)) / np.log1p(MAX_MM) * 255).astype(np.uint8)
+
+
+def predict_map(model, x, device):
+    """Whole-island rainfall (mm): overlapping 32x32 chips blended with a smooth window."""
+    x = torch.nn.functional.pad(x[None], (CHIP, CHIP, CHIP, CHIP), mode="replicate")[0]
+    _, h, w = x.shape
+    window = torch.hann_window(CHIP + 2, periodic=False)[1:-1]
+    window = window[:, None] * window[None]
+    spots = [(r, c) for r in range(0, h - CHIP + 1, STRIDE) for c in range(0, w - CHIP + 1, STRIDE)]
+    total, weight = torch.zeros(h, w), torch.zeros(h, w)
+    with torch.no_grad():
+        for k in range(0, len(spots), 512):
+            part = spots[k:k + 512]
+            out = model(torch.stack([x[:, r:r + CHIP, c:c + CHIP] for r, c in part]).to(device)).cpu()[:, 0]
+            for o, (r, c) in zip(out, part):
+                total[r:r + CHIP, c:c + CHIP] += o * window
+                weight[r:r + CHIP, c:c + CHIP] += window
+    y = (total / weight)[CHIP:CHIP + H, CHIP:CHIP + W].numpy()
+    return np.expm1(np.clip(y, 0, 7))
+
+
+def coarse_cells(day):
+    """The raw 0.1 degree IMERG cells for one Hawaiian day, before any interpolation."""
+    import pandas as pd
+    import rasterio
+
+    grids = []
+    for d in (pd.Timestamp(day), pd.Timestamp(day) + pd.Timedelta(days=1)):
+        with rasterio.open(next((DATA / "IMERG").glob(f"*3IMERG.{d:%Y%m%d}-*.tif"))) as src:
+            r0, c0 = src.index(WEST, NORTH)
+            r1, c1 = src.index(WEST + W * RES, NORTH - H * RES)
+            grids.append(src.read(1)[r0:r1 + 1, c0:c1 + 1] / 10.0)
+            west, north = src.transform * (c0, r0)
+    f = HST_OFFSET_H / 24
+    mm = (1 - f) * grids[0] + f * grids[1]
+    return dict(west=round(west, 4), north=round(north, 4), mm=np.round(mm, 1).tolist())
+
+
+def export_weights(model):
+    parts = []
+    def conv_block(block):
+        for conv, bn in ((block.block[0], block.block[1]), (block.block[3], block.block[4])):
+            parts.extend(fuse_conv_bn_weights(conv.weight, conv.bias, bn.running_mean, bn.running_var,
+                                              bn.eps, bn.weight, bn.bias))
+    for branch in (model.branch1, model.branch2):
+        for block in (branch.enc1, branch.enc2, branch.enc3):
+            conv_block(block)
+    conv_block(model.bottleneck)
+    for up, dec in ((model.up1, model.dec1), (model.up2, model.dec2), (model.up3, model.dec3)):
+        parts.extend([up.weight, up.bias])
+        conv_block(dec)
+    parts.extend([model.head.weight, model.head.bias])
+    flat = np.concatenate([p.detach().cpu().numpy().ravel() for p in parts]).astype("<f2")
+    assert np.isfinite(flat).all()
+    flat.tofile(PUBLIC / "weights.bin")
+
+
+def contours(elev):
+    paths = {}
+    for level in (1, *range(500, 4001, 500)):
+        cs = plt.contour(np.arange(W) + .5, np.arange(H) + .5, elev, [level])
+        parts = [p[::3] for p in cs.get_paths()[0].to_polygons(closed_only=False) if len(p) > 40]
+        paths["coast" if level == 1 else str(level)] = "".join(
+            "M" + "L".join(f"{a:.0f} {b:.0f}" for a, b in p) for p in parts)
+        plt.close()
+    return paths
+
+
+def pick_days(d):
+    """Six test days evenly spaced from wettest to driest by mean gauge rainfall. Not picked by skill."""
+    test = np.flatnonzero((d["days"] >= TEST[0]) & (d["days"] <= TEST[1]))
+    order = test[np.argsort(-np.nanmean(d["gauges"][test], 1))]
+    return sorted(order[np.linspace(0, len(order) - 1, 6).round().astype(int)])
+
+
+def main():
+    for p in (PUBLIC, JSON_DIR):
+        p.mkdir(parents=True, exist_ok=True)
+    device = torch.device("mps" if torch.backends.mps.is_available() else "cpu")
+    model = DualBranchUNet()
+    model.load_state_dict(torch.load(MODELS / "dual_branch_unet_v2.pth", map_location="cpu", weights_only=True))
     model.eval()
-    return model.to(device)
+    export_weights(model)
+    d = load()
+    topo, land = d["topo"], d["land"]
 
+    code = np.round(np.clip(topo[0], 0, None) * 10).astype(np.uint16)
+    Image.fromarray(np.dstack([code >> 8, code & 255, land * 255]).astype(np.uint8)).save(
+        PUBLIC / "terrain.png", optimize=True)
 
-def normalise(arr: np.ndarray) -> np.ndarray:
-    lo, hi = float(arr.min()), float(arr.max())
-    if hi - lo > 1e-8:
-        return (arr - lo) / (hi - lo)
-    # Flat / all-zero field (e.g. dry day): return zeros so no-rain stays dark,
-    # which is visually correct and avoids division by zero.
-    return np.zeros_like(arr)
+    def inputs(t):
+        f = lambda a: torch.from_numpy(a.astype(np.float32))
+        return encode_inputs(f(d["imerg"][t])[None], f(d["cloud"][t])[None], f(topo)[None])[0]
 
+    x = inputs(pick_days(d)[0])[:, 300:332, 380:412]
+    with torch.no_grad():
+        y = model(x[None])[0, 0]
+    (SITE / "__tests__" / "parity.json").write_text(json.dumps(
+        dict(input=np.round(x.numpy().ravel(), 5).tolist(), output=np.round(y.numpy().ravel(), 5).tolist())))
 
-def tile_inference(
-    model: torch.nn.Module,
-    raster: np.ndarray,
-    device: torch.device,
-) -> np.ndarray:
-    """Tile the full raster into 32×32 chips, run inference, stitch back."""
-    _, H, W = raster.shape
-    pad_h = (CHIP_SIZE - H % CHIP_SIZE) % CHIP_SIZE
-    pad_w = (CHIP_SIZE - W % CHIP_SIZE) % CHIP_SIZE
-    padded = np.pad(raster, ((0, 0), (0, pad_h), (0, pad_w)), mode="reflect")
-    # .copy() ensures normalisation writes to an independent buffer and cannot
-    # reach the original raster through a shared memory view.
-    padded = padded.copy()
-    _, PH, PW = padded.shape
+    model.to(device)
+    days = []
+    for t in pick_days(d):
+        raw = str(d["days"][t])
+        date = f"{raw[:4]}-{raw[4:6]}-{raw[6:]}"
+        pred = predict_map(model, inputs(t), device)
+        Image.fromarray(np.dstack([encode_mm(d["imerg"][t].astype(np.float32)),
+                                   np.round(d["cloud"][t] * 255).astype(np.uint8), encode_mm(pred)])).save(
+            PUBLIC / f"{date}.png", optimize=True)
+        ok = ~np.isnan(d["gauges"][t])
+        obs, at = d["gauges"][t][ok], pred[d["row"][ok], d["col"][ok]]
+        days.append(dict(date=date, meanGauge=round(float(obs.mean()), 1), coarse=coarse_cells(raw), gauges=[
+            dict(name=str(n), row=int(r), col=int(c), mm=round(float(m), 1), model=round(float(p), 1))
+            for n, r, c, m, p in zip(d["name"][ok], d["row"][ok], d["col"][ok], obs, at)]))
+        print(f"{date}  gauges {obs.mean():6.1f} mm  model at gauges {at.mean():6.1f} mm  map max {pred[land].max():.0f}")
 
-    chips, positions = [], []
-    for y in range(0, PH, CHIP_SIZE):
-        for x in range(0, PW, CHIP_SIZE):
-            chips.append(padded[:, y : y + CHIP_SIZE, x : x + CHIP_SIZE])
-            positions.append((y, x))
-
-    output = np.zeros((PH, PW), dtype=np.float32)
-    for i in range(0, len(chips), BATCH_SIZE):
-        batch = np.stack(chips[i : i + BATCH_SIZE])  # (B, 5, 32, 32)
-        tensor = torch.from_numpy(batch).float().to(device)
-        with torch.no_grad():
-            pred = model(tensor).squeeze(1).cpu().numpy()  # (B, 32, 32)
-        for j, (y, x) in enumerate(positions[i : i + BATCH_SIZE]):
-            output[y : y + CHIP_SIZE, x : x + CHIP_SIZE] = pred[j]
-
-    return output[:H, :W]
-
-
-def save_png(arr: np.ndarray, path: Path, *, vmin: float = 0.0, vmax: float = 1.0) -> None:
-    fig, ax = plt.subplots(figsize=(6, 6), dpi=150)
-    ax.imshow(arr, cmap="viridis", vmin=vmin, vmax=vmax, aspect="equal")
-    ax.axis("off")
-    fig.tight_layout(pad=0)
-    fig.savefig(path, bbox_inches="tight", pad_inches=0)
-    plt.close(fig)
-
-
-def export_date(
-    date_str: str, model: torch.nn.Module, device: torch.device
-) -> None:
-    tif_path = PROCESSED_DIR / f"processed_precip_{date_str}.tif"
-    if not tif_path.exists():
-        print(f"  SKIP {date_str} — TIF not found at {tif_path}")
-        return
-
-    with rasterio.open(tif_path) as src:
-        raster = src.read().astype(np.float32)  # (5, H, W)
-
-    # Normalise band 0 (IMERG) once here, before passing to tile_inference.
-    raster[0] = normalise(raster[0])
-    pred = tile_inference(model, raster, device)
-    pred_norm = normalise(pred)
-
-    date_fmt = f"{date_str[:4]}-{date_str[4:6]}-{date_str[6:]}"
-    out_dir = OUT_DIR / date_fmt
-    out_dir.mkdir(parents=True, exist_ok=True)
-
-    save_png(raster[0], out_dir / "imerg.png")
-    save_png(pred_norm, out_dir / "pred.png")
-    print(f"  OK  {date_fmt}  →  {out_dir}")
-
-
-def main() -> None:
-    if torch.cuda.is_available():
-        device = torch.device("cuda")
-    elif torch.backends.mps.is_available():
-        device = torch.device("mps")
-    else:
-        device = torch.device("cpu")
-    print(f"Device: {device}")
-    print(f"Loading checkpoint: {CHECKPOINT}")
-    model = load_model(CHECKPOINT, device)
-
-    OUT_DIR.mkdir(parents=True, exist_ok=True)
-    for date_str in SAMPLE_DATES:
-        print(f"Exporting {date_str} ...")
-        export_date(date_str, model, device)
-
-    print("Done.")
+    (JSON_DIR / "days.json").write_text(json.dumps(days))
+    (JSON_DIR / "contours.json").write_text(json.dumps(contours(topo[0])))
+    (JSON_DIR / "metrics.json").write_text((MODELS / "metrics_v2.json").read_text())
 
 
 if __name__ == "__main__":
