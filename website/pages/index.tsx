@@ -17,7 +17,7 @@ const Home: NextPage<HomeProps> = ({ basePath }) => (
     <Hero />
     <Problem />
     <Approach />
-    <Results basePath={basePath} />
+    <Results />
     <Demo basePath={basePath} />
     <About />
   </>

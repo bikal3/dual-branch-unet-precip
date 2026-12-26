@@ -1,25 +1,22 @@
-import { render, screen } from '@testing-library/react';
+import { fireEvent, render, screen } from '@testing-library/react';
 import Results from '@/components/Results';
+import metrics from '@/data/metrics.json';
 
-describe('Results', () => {
-  it('shows the best val loss', () => {
-    render(<Results basePath="" />);
-    expect(screen.getByText('0.0361')).toBeInTheDocument();
-  });
+test('reports the measured scores, including the baselines', () => {
+  render(<Results />);
+  const { test: t, unseen_gauges: u } = metrics;
+  [t.imerg.mae, t.typical.mae, t.model.mae, u.neighbours.mae, u.model.mae].forEach((v) =>
+    expect(screen.getAllByText(v.toFixed(2)).length).toBeGreaterThan(0));
+});
 
-  it('shows the test loss', () => {
-    render(<Results basePath="" />);
-    expect(screen.getByText('0.0332')).toBeInTheDocument();
-  });
+test('the written verdict agrees with the numbers', () => {
+  render(<Results />);
+  const gain = 1 - metrics.unseen_gauges.model.mae / metrics.unseen_gauges.neighbours.mae;
+  expect(screen.getByTestId('unseen-verdict')).toHaveTextContent(Math.abs(gain) < 0.05 ? /is level with/ : gain > 0 ? /beats/ : /does worse/);
+});
 
-  it('renders the loss curve image', () => {
-    render(<Results basePath="/precipitation-downsampling" />);
-    const img = screen.getByRole('img', { name: /loss curve/i });
-    expect(img).toHaveAttribute('src', '/precipitation-downsampling/loss_curve.png');
-  });
-
-  it('has the correct section id', () => {
-    const { container } = render(<Results basePath="" />);
-    expect(container.querySelector('#results')).not.toBeNull();
-  });
+test('hovering a dot names the gauge', () => {
+  const { container } = render(<Results />);
+  fireEvent.pointerEnter(container.querySelector('circle')!.parentElement!);
+  expect(screen.getByText(new RegExp(`^${metrics.by_gauge[0].name}: measured`))).toBeInTheDocument();
 });
