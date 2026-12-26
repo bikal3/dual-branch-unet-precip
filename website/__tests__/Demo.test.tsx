@@ -1,49 +1,33 @@
-import { render, screen, fireEvent } from '@testing-library/react';
+import { fireEvent, render, screen } from '@testing-library/react';
 import Demo from '@/components/Demo';
+import { DAYS, longDate } from '@/lib/days';
+import { coarseAt, decodeMm, lonLatToCell } from '@/lib/grid';
 
-// DemoMap is dynamically imported — mock next/dynamic so tests don't need Leaflet
-jest.mock('next/dynamic', () => () => {
-  const MockMap = ({ date, opacity }: { date: string; opacity: number }) => (
-    <div data-testid="demo-map" data-date={date} data-opacity={opacity} />
-  );
-  MockMap.displayName = 'MockMap';
-  return MockMap;
+test('choosing a day updates the map and the gauge table', () => {
+  render(<Demo basePath="" />);
+  const days = screen.getAllByRole('button').filter((b) => b.hasAttribute('aria-pressed'));
+  expect(days).toHaveLength(DAYS.length);
+  fireEvent.click(days[0]);
+  expect(days[0]).toHaveAttribute('aria-pressed', 'true');
+  expect(screen.getByRole('img', { name: new RegExp(longDate(DAYS[0].date)) })).toBeInTheDocument();
+  expect(screen.getAllByRole('row')).toHaveLength(DAYS[0].gauges.length + 1);
 });
 
-const BASE_PATH = '';
+test('the divider moves', () => {
+  render(<Demo basePath="" />);
+  const slider = screen.getByRole('slider', { name: /divider/i });
+  fireEvent.change(slider, { target: { value: '80' } });
+  expect(slider).toHaveValue('80');
+});
 
-describe('Demo', () => {
-  it('renders a day button for each sample date', () => {
-    render(<Demo basePath={BASE_PATH} />);
-    expect(screen.getByRole('button', { name: /jan 15/i })).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: /mar 10/i })).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: /jul 20/i })).toBeInTheDocument();
-  });
+test('every demo day is in the test period', () => {
+  DAYS.forEach((d) => expect(d.date >= '2021-04-01' && d.date <= '2021-06-30').toBe(true));
+});
 
-  it('renders the opacity slider', () => {
-    render(<Demo basePath={BASE_PATH} />);
-    expect(screen.getByRole('slider')).toBeInTheDocument();
-  });
-
-  it('passes the first date to the map by default', () => {
-    render(<Demo basePath={BASE_PATH} />);
-    expect(screen.getByTestId('demo-map')).toHaveAttribute('data-date', '2020-01-15');
-  });
-
-  it('changes the selected date when a day button is clicked', () => {
-    render(<Demo basePath={BASE_PATH} />);
-    fireEvent.click(screen.getByRole('button', { name: /mar 10/i }));
-    expect(screen.getByTestId('demo-map')).toHaveAttribute('data-date', '2020-03-10');
-  });
-
-  it('has the correct section id', () => {
-    const { container } = render(<Demo basePath={BASE_PATH} />);
-    expect(container.querySelector('#demo')).not.toBeNull();
-  });
-
-  it('updates opacity when the slider changes', () => {
-    render(<Demo basePath={BASE_PATH} />);
-    fireEvent.change(screen.getByRole('slider'), { target: { value: '0.5' } });
-    expect(screen.getByTestId('demo-map')).toHaveAttribute('data-opacity', '0.5');
-  });
+test('grid lookups', () => {
+  expect(decodeMm(0)).toBe(0);
+  expect(decodeMm(255)).toBeCloseTo(400);
+  const day = { ...DAYS[0], coarse: { west: -156.1, north: 20.3, mm: [[1, 2], [3, 4]] } };
+  const { row, col } = lonLatToCell(-155.95, 20.15); // second row, second column of cells
+  expect(coarseAt(day, Math.floor(row), Math.floor(col))).toBe(4);
 });

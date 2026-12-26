@@ -1,79 +1,85 @@
-import dynamic from 'next/dynamic';
 import { useState } from 'react';
+import RainMap, { type Hover } from './RainMap';
+import RainLegend from './RainLegend';
+import { NORTH, RES, WEST, css, rainColor } from '@/lib/grid';
+import { DAYS, longDate, shortDate, wettest } from '@/lib/days';
 
-const DemoMap = dynamic(() => import('./DemoMap'), { ssr: false });
+const mm = (v: number) => `${v < 10 ? v.toFixed(1) : Math.round(v)} mm`;
 
-const SAMPLE_DATES: { label: string; value: string }[] = [
-  { label: 'Jan 15', value: '2020-01-15' },
-  { label: 'Mar 10', value: '2020-03-10' },
-  { label: 'Jul 20', value: '2020-07-20' },
-];
+export default function Demo({ basePath }: { basePath: string }) {
+  const [index, setIndex] = useState(wettest);
+  const [split, setSplit] = useState(50);
+  const [gauges, setGauges] = useState(true);
+  const [hover, setHover] = useState<Hover | null>(null);
+  const day = DAYS[index];
 
-interface DemoProps {
-  basePath: string;
-}
-
-export default function Demo({ basePath }: DemoProps) {
-  const [selectedDate, setSelectedDate] = useState(SAMPLE_DATES[0].value);
-  const [opacity, setOpacity] = useState(0.5);
+  const rows: [string, string, string?][] = hover
+    ? [
+        ['Satellite', mm(hover.coarse), css(rainColor(hover.coarse))],
+        ['Network', mm(hover.pred), css(rainColor(hover.pred))],
+        ['Elevation', `${Math.round(hover.elev).toLocaleString('en-US')} m`],
+        ['Position', `${(NORTH - hover.row * RES).toFixed(2)}° N, ${(-(WEST + hover.col * RES)).toFixed(2)}° W`],
+      ]
+    : [];
 
   return (
-    <section id="demo" className="bg-gray-50 py-20 px-6">
-      <div className="mx-auto max-w-3xl">
-        <h2 className="text-3xl font-bold text-gray-900">Interactive Demo</h2>
-        <p className="mt-2 text-gray-600 text-sm">
-          Slide to blend between the raw IMERG input (10 km) and the
-          Dual-Branch U-Net prediction (250 m). Pick a date to load a different
-          day.
-        </p>
-
-        {/* Day picker */}
-        <div className="mt-6 flex gap-2">
-          {SAMPLE_DATES.map(({ label, value }) => (
-            <button
-              key={value}
-              onClick={() => setSelectedDate(value)}
-              className={`rounded-md px-4 py-1.5 text-sm font-medium transition-colors ${
-                selectedDate === value
-                  ? 'bg-blue-600 text-white'
-                  : 'bg-white border border-gray-300 text-gray-700 hover:bg-gray-100'
-              }`}
-            >
-              {label}
-            </button>
-          ))}
+    <section id="demo" className="border-y border-rule bg-sea py-20 sm:py-28">
+      <div className="wrap grid gap-10 lg:grid-cols-[2fr_3fr] lg:gap-16">
+        <div>
+          <h2>Compare them yourself</h2>
+          <p className="mt-6">
+            None of these days were used in training. They are evenly spaced from the wettest to the driest day of the
+            test period, not chosen for good results.
+          </p>
+          <div className="mt-6 grid grid-cols-2 gap-2 sm:grid-cols-3" role="group" aria-label="Day">
+            {DAYS.map((d, i) => (
+              <button key={d.date} className="chip py-2" aria-pressed={i === index} onClick={() => { setIndex(i); setHover(null); }}>
+                <span className="block font-bold">{shortDate(d.date)}</span>
+                <span className="num text-sm">gauges: {mm(d.meanGauge)}</span>
+              </button>
+            ))}
+          </div>
+          <label className="mt-6 flex min-h-[44px] items-center gap-3">
+            <input type="checkbox" className="h-5 w-5 accent-rust" checked={gauges} onChange={(e) => setGauges(e.target.checked)} />
+            Show rain gauges, filled with the measured rainfall
+          </label>
+          <div className="mt-4"><RainLegend /></div>
+          <div className="mt-6 min-h-[8.5rem] border-t-2 border-ink pt-3" data-testid="readout">
+            {hover ? (
+              <dl className="num grid grid-cols-[auto_1fr] gap-x-6">
+                {rows.map(([k, v, color]) => (
+                  <div key={k} className="contents">
+                    <dt className="text-muted">{k}</dt>
+                    <dd>{color && <span aria-hidden className="mr-2 inline-block h-3 w-3 border border-ink/40" style={{ background: color }} />}{v}</dd>
+                  </div>
+                ))}
+              </dl>
+            ) : <p className="text-muted">Point at the island, or tap it, to read values.</p>}
+          </div>
         </div>
-
-        {/* Opacity slider */}
-        <div className="mt-4 flex items-center gap-4">
-          <span className="text-xs text-gray-500 w-16 text-right">IMERG</span>
-          <input
-            type="range"
-            min={0}
-            max={1}
-            step={0.01}
-            value={opacity}
-            onChange={(e) => setOpacity(parseFloat(e.target.value))}
-            className="flex-1"
-          />
-          <span className="text-xs text-gray-500 w-24">Prediction</span>
-        </div>
-
-        {/* Map */}
-        <div className="mt-4 rounded-md overflow-hidden border border-gray-200" style={{ isolation: 'isolate' }}>
-          <DemoMap date={selectedDate} opacity={opacity} basePath={basePath} />
-        </div>
-
-        {/* Legend */}
-        <div className="mt-2 flex items-center gap-2 text-xs text-gray-500">
-          <div
-            className="h-3 w-32 rounded"
-            style={{
-              background:
-                'linear-gradient(to right, #440154, #31688e, #35b779, #fde725)',
-            }}
-          />
-          <span>0 mm/day → high (normalised)</span>
+        <div>
+          <div className="mx-auto max-w-[36rem]">
+            <div className="flex justify-between font-bold"><span>Satellite, 10 km</span><span>Network, 250 m</span></div>
+            <RainMap base={basePath} day={day} gauges={gauges} onHover={setHover} clip={`inset(0 0 0 ${split}%)`}
+              label={`Rainfall on ${longDate(day.date)}: satellite on the left of the divider, network prediction on the right.`}>
+              <span aria-hidden className="pointer-events-none absolute inset-y-0 w-0.5 -translate-x-1/2 bg-ink" style={{ left: `${split}%` }} />
+            </RainMap>
+            <input type="range" min={0} max={100} value={split} onChange={(e) => setSplit(+e.target.value)} className="mt-2 h-11 w-full"
+              aria-label="Divider between satellite and network" />
+          </div>
+          <details className="mt-4">
+            <summary className="min-h-[44px] cursor-pointer py-2 font-medium">Every gauge on {longDate(day.date)}</summary>
+            <div className="max-h-80 overflow-auto">
+              <table className="data-table num">
+                <thead><tr><th>Gauge</th><th>Measured</th><th>Network</th></tr></thead>
+                <tbody>
+                  {[...day.gauges].sort((a, b) => b.mm - a.mm).map((g) => (
+                    <tr key={g.name + g.row + g.col}><td>{g.name}</td><td>{mm(g.mm)}</td><td>{mm(g.model)}</td></tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </details>
         </div>
       </div>
     </section>
