@@ -3,6 +3,10 @@
 > CNN1 of the Precipitation Downscaling project (ADLEO Course).  
 > Owner: Bikal
 
+> **This page documents version 1.** Its data pipeline had faults that make the results below misleading.
+> The network is unchanged, but the data, training and scores were replaced. See "Why there is a v2" in the
+> [README](../README.md).
+
 ---
 
 ## Table of Contents
