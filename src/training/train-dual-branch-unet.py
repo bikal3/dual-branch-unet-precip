@@ -1,207 +1,181 @@
 """
-Dual Branch UNet — Training Script
-Usage:
-    python src/training/train-dual-branch-unet.py
-    python src/training/train-dual-branch-unet.py --train-start 20200101 --train-end 20201231 \
-                    --val-start 20210101   --val-end 20210331   \
-                    --epochs 50 --batch-size 64 --lr 1e-3
-"""
+Dual Branch U-Net: training and evaluation (v2 pipeline).
 
+    python src/training/station_dataset.py                 # once: build the dataset
+    python src/training/train-dual-branch-unet.py          # train, then score on the test days
+    python src/training/train-dual-branch-unet.py --folds 5   # score at gauges the network never saw
+
+Writes models/dual_branch_unet_v2.pth and models/metrics_v2.json.
+The epoch is chosen on validation days only; test days are scored once, at the end.
+"""
 import argparse
+import json
 import sys
 from pathlib import Path
 
-import matplotlib.pyplot as plt
+import numpy as np
 import torch
-from torch.utils.data import DataLoader
 
 BASE_DIR = Path(__file__).resolve().parent.parent.parent
 sys.path.insert(0, str(BASE_DIR))
 
-from src.models.unet import DualBranchUNet, DualBranchLoss
-from src.training.load_dataset import LoadDataset
+from src.models.unet import DualBranchLoss, DualBranchUNet
+from src.training.station_dataset import StationChips, load
+
+TRAIN, VAL, TEST = ("20200101", "20201231"), ("20210101", "20210331"), ("20210401", "20210630")
+CHECKPOINT = BASE_DIR / "models" / "dual_branch_unet_v2.pth"
+METRICS = BASE_DIR / "models" / "metrics_v2.json"
 
 
-# ── Device ─────────────────────────────────────────────────────────────────
 def get_device():
     if torch.backends.mps.is_available():
-        return torch.device('mps')
-    if torch.cuda.is_available():
-        return torch.device('cuda')
-    return torch.device('cpu')
+        return torch.device("mps")
+    return torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
 
-# ── Argument parsing ────────────────────────────────────────────────────────
 def parse_args():
-    parser = argparse.ArgumentParser(description='Train Dual Branch UNet')
-    parser.add_argument('--train-start',  default='20200101', help='Training start date YYYYMMDD')
-    parser.add_argument('--train-end',    default='20201231', help='Training end date YYYYMMDD')
-    parser.add_argument('--val-start',    default='20210101', help='Validation start date YYYYMMDD')
-    parser.add_argument('--val-end',      default='20210331', help='Validation end date YYYYMMDD (default: end of Mar 2021)')
-    parser.add_argument('--test-start',   default='20210401', help='Test start date YYYYMMDD (default: Apr 2021)')
-    parser.add_argument('--test-end',     default='20210630', help='Test end date YYYYMMDD (default: end of Jun 2021)')
-    parser.add_argument('--chip-size',    type=int,   default=32,   help='Chip size in pixels')
-    parser.add_argument('--batch-size',   type=int,   default=64,   help='Batch size')
-    parser.add_argument('--num-workers',  type=int,   default=8,    help='DataLoader worker processes')
-    parser.add_argument('--epochs',       type=int,   default=50,   help='Number of training epochs')
-    parser.add_argument('--lr',           type=float, default=1e-3, help='Learning rate')
-    parser.add_argument('--lambda-mse',   type=float, default=1.0,  help='Weight for masked MSE loss')
-    parser.add_argument('--lambda-tv',    type=float, default=0.1,  help='Weight for TV loss')
-    parser.add_argument('--csv-path',     default=None, help='Path to file_paths.csv (default: data/processed/file_paths.csv)')
-    parser.add_argument('--save-path',    default=None, help='Checkpoint save path (default: models/dual_branch_unet.pth)')
-    parser.add_argument('--no-plot',      action='store_true', help='Disable saving the loss curve plot')
-    return parser.parse_args()
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--epochs", type=int, default=8)
+    p.add_argument("--batch-size", type=int, default=128)
+    p.add_argument("--lr", type=float, default=1e-3, help="peak rate; ramps up, then decays to ~0")
+    p.add_argument("--weight-decay", type=float, default=0.05)
+    p.add_argument("--lambda-mse", type=float, default=1.0)
+    p.add_argument("--lambda-tv", type=float, default=0.1)
+    p.add_argument("--chip-size", type=int, default=32)
+    p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--folds", type=int, default=0, help="K-fold cross-validation over gauges")
+    p.add_argument("--eval-only", action="store_true", help="re-score the saved checkpoint")
+    return p.parse_args()
+
+
+def predict(model, ds):
+    """Rainfall in mm at the gauge pixel of every chip."""
+    model.eval()
+    out = []
+    with torch.no_grad():
+        for i in torch.arange(len(ds), device=ds.idx.device).split(512):
+            x, _, _, (r, q) = ds.batch(i)
+            out.append(model(x)[torch.arange(len(i), device=x.device), 0, r, q])
+    return np.expm1(np.clip(torch.cat(out).cpu().numpy(), 0, 7))
+
+
+def score(pred, obs):
+    lp, lo = np.log1p(pred), np.log1p(obs)
+    corr = lambda a, b: float(np.corrcoef(a, b)[0, 1]) if a.std() > 0 else float("nan")
+    return dict(n=len(obs), mae=float(np.abs(pred - obs).mean()), rmse=float(np.sqrt(((pred - obs) ** 2).mean())),
+                bias=float((pred - obs).mean()), r=corr(pred, obs), log_mse=float(((lp - lo) ** 2).mean()),
+                log_r=corr(lp, lo))
+
+
+def typical_day(data):
+    """Each gauge's typical 2020 day: the mean in log space, i.e. what the loss itself rewards."""
+    logs = np.log1p(data["gauges"][data["days"] <= TRAIN[1]])
+    count = (~np.isnan(logs)).sum(0)
+    return np.where(count > 0, np.expm1(np.nansum(logs, 0) / np.maximum(count, 1)), np.nan)
+
+
+def neighbours_typical(data, use):
+    """For every gauge: inverse-distance average of the typical days of the gauges in `use`."""
+    typical = typical_day(data)
+    use = use & ~np.isnan(typical)
+    dist = np.hypot(data["row"][:, None] - data["row"][use], data["col"][:, None] - data["col"][use])
+    w = 1 / np.maximum(dist, 1) ** 2
+    return (w * typical[use]).sum(1) / w.sum(1)
+
+
+def gauge_folds(data, k):
+    """Deal gauges out by wetness, so every fold spans dry leeward to wet windward sites."""
+    year = data["gauges"][data["days"] <= TRAIN[1]]
+    wetness = np.nansum(year, 0) / np.maximum((~np.isnan(year)).sum(0), 1)
+    fold = np.empty(len(wetness), int)
+    fold[np.argsort(wetness)] = np.arange(len(wetness)) % k
+    return fold
+
+
+def evaluate(data, model, test):
+    s, obs, pred = test.items[:, 1], test.mm, predict(model, test)
+    days = np.flatnonzero((data["days"] >= TEST[0]) & (data["days"] <= TEST[1]))[test.items[:, 0]]
+    imerg = data["imerg"][days, data["row"][s], data["col"][s]].astype(np.float32)
+    typical = typical_day(data)
+    typical = np.where(np.isnan(typical), np.nanmean(typical), typical)[s]
+    out = dict(model=score(pred, obs), imerg=score(imerg, obs), typical=score(typical, obs))
+
+    gauges = [k for k in np.unique(s) if (s == k).sum() >= 40]
+    avg = lambda v: np.array([v[s == k].mean() for k in gauges])
+    for name, v in (("model", pred), ("imerg", imerg), ("typical", typical)):
+        out[name]["place_r"] = float(np.corrcoef(avg(v), avg(obs))[0, 1])
+        if name != "typical":  # constant in time, so it has no day-to-day skill by construction
+            out[name]["day_r"] = float(np.nanmedian([
+                np.corrcoef(np.log1p(v[s == k]), np.log1p(obs[s == k]))[0, 1] for k in gauges]))
+    by_gauge = [dict(name=str(data["name"][k]), obs=round(float(o), 2), model=round(float(m), 2), imerg=round(float(i), 2))
+                for k, o, m, i in zip(gauges, avg(obs), avg(pred), avg(imerg))]
+    by_amount = []
+    for lo, hi in ((0, 1), (1, 10), (10, 25), (25, np.inf)):
+        k = (obs >= lo) & (obs < hi)
+        by_amount.append(dict(lo=lo, hi=None if np.isinf(hi) else hi, n=int(k.sum()), obs=float(obs[k].mean()),
+                              model=float(pred[k].mean()), imerg=float(imerg[k].mean())))
+    return dict(test=out, by_gauge=by_gauge, by_amount=by_amount)
+
+
+def fit(args, data, device, stations=None, checkpoint=None):
+    torch.manual_seed(args.seed)
+    chips = lambda split: StationChips(data, *split, stations, args.chip_size, device)
+    train, val = chips(TRAIN), chips(VAL)
+    model = DualBranchUNet().to(device)
+    criterion = DualBranchLoss(args.lambda_mse, args.lambda_tv)
+    opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
+    steps_per_epoch = -(-len(train) // args.batch_size)
+    schedule = torch.optim.lr_scheduler.OneCycleLR(opt, args.lr, epochs=args.epochs, steps_per_epoch=steps_per_epoch)
+    history, best, state = [], float("inf"), None
+    for epoch in range(1, args.epochs + 1):
+        model.train()
+        total, steps = 0.0, 0
+        for i in torch.randperm(len(train), device=device).split(args.batch_size):
+            x, y, mask, _ = train.batch(i, jitter=True)
+            opt.zero_grad()
+            loss, mse, _ = criterion(model(x), y, mask)
+            loss.backward()
+            opt.step()
+            schedule.step()
+            total, steps = total + mse.detach(), steps + 1
+        v = score(predict(model, val), val.mm)["log_mse"]
+        history.append(dict(epoch=epoch, train=float(total) / steps, val=v))
+        print(f"epoch {epoch:>2}  train {history[-1]['train']:.4f}  val {v:.4f}{'  *' if v < best else ''}", flush=True)
+        if v < best:
+            best, state = v, {k: t.detach().cpu().clone() for k, t in model.state_dict().items()}
+    model.load_state_dict(state)
+    if checkpoint:
+        torch.save(state, checkpoint)
+    return model, history
 
 
 def main():
-    args = parse_args()
-    device = get_device()
+    args, device, data = parse_args(), get_device(), load()
+    results = json.loads(METRICS.read_text()) if METRICS.exists() else {}
+    test = StationChips(data, *TEST, None, args.chip_size, device)
 
-    csv_path  = Path(args.csv_path)  if args.csv_path  else BASE_DIR / 'data' / 'processed' / 'file_paths.csv'
-    save_path = Path(args.save_path) if args.save_path else BASE_DIR / 'models' / 'dual_branch_unet.pth'
-
-    print(f'Device      : {device}')
-    print(f'Batch size  : {args.batch_size}')
-    print(f'Workers     : {args.num_workers}')
-    print(f'Epochs      : {args.epochs}')
-    print(f'LR          : {args.lr}')
-    print(f'Train dates : {args.train_start} → {args.train_end}')
-    print(f'Val dates   : {args.val_start} → {args.val_end}')
-    print(f'Test dates  : {args.test_start} → {args.test_end}')
-    print(f'CSV         : {csv_path}')
-    print(f'Checkpoint  : {save_path}')
-    print()
-
-    # ── Datasets ───────────────────────────────────────────────────────────
-    train_ds = LoadDataset(
-        src_dir=BASE_DIR,
-        csv_path=csv_path,
-        start_date=args.train_start,
-        end_date=args.train_end,
-        chip_size=args.chip_size,
-        transform=True,
-        apply_normalization=True,
-    )
-    val_ds = LoadDataset(
-        src_dir=BASE_DIR,
-        csv_path=csv_path,
-        start_date=args.val_start,
-        end_date=args.val_end,
-        chip_size=args.chip_size,
-        transform=False,
-        apply_normalization=True,
-    )
-    test_ds = LoadDataset(
-        src_dir=BASE_DIR,
-        csv_path=csv_path,
-        start_date=args.test_start,
-        end_date=args.test_end,
-        chip_size=args.chip_size,
-        transform=False,
-        apply_normalization=True,
-    )
-    print(f'Train chips : {len(train_ds)} | Val chips: {len(val_ds)} | Test chips: {len(test_ds)}')
-
-    train_loader = DataLoader(
-        train_ds, batch_size=args.batch_size, shuffle=True,
-        num_workers=args.num_workers, persistent_workers=True,
-    )
-    val_loader = DataLoader(
-        val_ds, batch_size=args.batch_size, shuffle=False,
-        num_workers=args.num_workers, persistent_workers=True,
-    )
-    test_loader = DataLoader(
-        test_ds, batch_size=args.batch_size, shuffle=False,
-        num_workers=args.num_workers, persistent_workers=True,
-    )
-
-    # ── Model, loss, optimizer ─────────────────────────────────────────────
-    model     = DualBranchUNet(branch1_in=2, branch2_in=3).to(device)
-    criterion = DualBranchLoss(masked_mse_weight=args.lambda_mse, tv_weight=args.lambda_tv)
-    optimizer = torch.optim.Adam(model.parameters(), lr=args.lr)
-
-    n_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
-    print(f'Parameters  : {n_params:,}\n')
-
-    # ── Training loop ──────────────────────────────────────────────────────
-    train_losses, val_losses = [], []
-    best_val_loss = float('inf')
-    best_epoch    = 1
-
-    for epoch in range(args.epochs):
-        # Train
-        model.train()
-        epoch_loss = epoch_mse = epoch_tv = 0.0
-        for inputs, targets, masks in train_loader:
-            inputs  = inputs.to(device)
-            targets = targets.to(device)
-            masks   = masks.to(device)
-            optimizer.zero_grad()
-            preds = model(inputs)
-            loss, mse_loss, tv_loss = criterion(preds, targets, masks)
-            loss.backward()
-            optimizer.step()
-            epoch_loss += loss.item()
-            epoch_mse  += mse_loss.item()
-            epoch_tv   += tv_loss.item()
-        train_losses.append(epoch_loss / len(train_loader))
-
-        # Validate
-        model.eval()
-        val_loss = val_mse = val_tv = 0.0
-        with torch.no_grad():
-            for inputs, targets, masks in val_loader:
-                inputs  = inputs.to(device)
-                targets = targets.to(device)
-                masks   = masks.to(device)
-                loss, mse_loss, tv_loss = criterion(model(inputs), targets, masks)
-                val_loss += loss.item()
-                val_mse  += mse_loss.item()
-                val_tv   += tv_loss.item()
-        val_losses.append(val_loss / len(val_loader))
-
-        if val_losses[-1] < best_val_loss:
-            best_val_loss = val_losses[-1]
-            best_epoch    = epoch + 1
-            save_path.parent.mkdir(parents=True, exist_ok=True)
-            torch.save(model.state_dict(), save_path)
-
-        print(f'Epoch {epoch+1:>3}/{args.epochs}  '
-              f'train={train_losses[-1]:.4f} (mse={epoch_mse/len(train_loader):.4f} tv={epoch_tv/len(train_loader):.4f})  '
-              f'val={val_losses[-1]:.4f} (mse={val_mse/len(val_loader):.4f} tv={val_tv/len(val_loader):.4f})'
-              f'{"  ✓ best" if val_losses[-1] == best_val_loss else ""}')
-
-    # ── Test evaluation ────────────────────────────────────────────────────
-    model.eval()
-    test_loss = 0.0
-    with torch.no_grad():
-        for inputs, targets, masks in test_loader:
-            inputs  = inputs.to(device)
-            targets = targets.to(device)
-            masks   = masks.to(device)
-            loss, _, _ = criterion(model(inputs), targets, masks)
-            test_loss += loss.item()
-    test_loss /= len(test_loader)
-    print(f'\nTest loss: {test_loss:.4f}')
-
-    print(f'\nBest checkpoint (epoch {best_epoch}, val={best_val_loss:.4f}) saved to {save_path}')
-
-    # ── Loss curve plot ────────────────────────────────────────────────────
-    if not args.no_plot:
-        plot_path = BASE_DIR / 'docs' / 'loss_curve.png'
-        plot_path.parent.mkdir(parents=True, exist_ok=True)
-        plt.figure(figsize=(8, 4))
-        plt.plot(train_losses, label='Train')
-        plt.plot(val_losses,   label='Val')
-        plt.xlabel('Epoch')
-        plt.ylabel('Loss')
-        plt.title('Dual Branch UNet — Loss Curves')
-        plt.legend()
-        plt.tight_layout()
-        plt.savefig(plot_path, dpi=150)
-        plt.close()
-        print(f'Loss curve saved to {plot_path}')
+    if args.folds:
+        fold, s = gauge_folds(data, args.folds), test.items[:, 1]
+        pred, near = np.full((2, len(test)), np.nan, np.float32)
+        for k in range(args.folds):
+            held = fold[s] == k
+            near[held] = neighbours_typical(data, fold != k)[s[held]]
+            print(f"fold {k + 1}/{args.folds}: holding out {(fold == k).sum()} gauges")
+            model, _ = fit(args, data, device, stations=fold != k)
+            pred[held] = predict(model, test)[held]
+        assert not np.isnan(pred).any()
+        results["unseen_gauges"] = dict(folds=args.folds, model=score(pred, test.mm), neighbours=score(near, test.mm))
+    else:
+        if args.eval_only:
+            model = DualBranchUNet().to(device)
+            model.load_state_dict(torch.load(CHECKPOINT, map_location=device, weights_only=True))
+        else:
+            model, history = fit(args, data, device, checkpoint=CHECKPOINT)
+            results.update(config=vars(args), history=history)
+        results.update(evaluate(data, model, test))
+    METRICS.write_text(json.dumps(results))
+    print(json.dumps({k: v for k, v in results.items() if k in ("test", "unseen_gauges")}, indent=1))
 
 
-if __name__ == '__main__':
+if __name__ == "__main__":
     main()
